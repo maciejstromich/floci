@@ -112,8 +112,26 @@ Agreement request acceptance persists the resulting agreement and exposes it thr
 
 The API is served in the regions AWS publishes an endpoint for: `us-east-1`, `us-iso-east-1`, `us-isob-east-1`, `us-isof-south-1` and `eusc-de-east-1`. Requests signed for any other region are rejected with a `ValidationException`.
 
+An agreement's proposer is the account whose catalog holds the offer with the proposal identifier, so a buyer account can
+subscribe to the product of a seller account. The seller reads the agreement with `DescribeAgreement` and
+`GetAgreementTerms`. When no catalog has the offer, the acceptor is the proposer too.
+
+The proposer gets the events of the agreement on its default EventBridge bus, with the source `aws.agreement-marketplace`:
+
+| When | `detail-type` |
+|---|---|
+| `AcceptAgreementRequest` for a new or replaced agreement | `Purchase Agreement Created - Proposer`, `License Updated - Manufacturer` |
+| `AcceptAgreementRequest` for an amendment | `Purchase Agreement Amended - Proposer`, `License Updated - Manufacturer` |
+| `CancelAgreement` or `AcceptAgreementCancellationRequest` of an active agreement | `Purchase Agreement Ended - Proposer`, `License Deprovisioned - Manufacturer` |
+
+The `- Manufacturer` form of an agreement event is not sent, as AWS leaves it out for a seller that is both the proposer
+and the manufacturer. The license events need the offer's `ProductId`.
+
 ### Known deviations
 
+- `License Deprovisioned - Manufacturer` is sent together with `Purchase Agreement Ended - Proposer`, and an agreement that
+  reaches its end time sends neither. The other agreement events of the seller guide are not sent.
+- `Purchase Agreement Amended - Proposer` has no `autoRenewalEnabled`, `renewalSummary` or `product`.
 - Accepted agreements use a local 365-day duration instead of deriving the end time from requested terms.
 - `PartyType` is validated for AWS-compatible values but does not otherwise change which locally stored agreements match.
 
@@ -157,6 +175,18 @@ Requests are checked against constraints generated from botocore's model, and `t
 ## Marketplace Metering
 
 Metering records and idempotency state are persisted through `StorageFactory`, isolated by AWS account and region. `RegisterUsage` produces locally signed PS256 JWTs with an emulator-generated RSA key.
+
+AWS gives the buyer's browser an opaque registration token for the seller. In Floci, use the agreement ID as the token:
+called by the agreement's proposer, `ResolveCustomer` then returns the agreement's product code, acceptor and license, and
+the agreement ID in `Metadata`. Any other token still resolves to a customer made up from the token.
+
+`BatchMeterUsage` answers `CustomerNotSubscribed` for a customer or license whose agreements all ended more than an hour
+ago, after AWS's final reporting window.
+
+### Known deviations
+
+- `BatchMeterUsage` accepts usage for a customer or license no agreement is known for, where AWS answers
+  `CustomerNotSubscribed` or an error.
 
 ## Marketplace Discovery
 

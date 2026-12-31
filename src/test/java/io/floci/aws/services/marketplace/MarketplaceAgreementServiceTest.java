@@ -10,6 +10,10 @@ import tools.jackson.databind.ObjectMapper;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 class MarketplaceAgreementServiceTest {
     private final ObjectMapper mapper = JacksonConfig.jsonMapper();
@@ -18,6 +22,7 @@ class MarketplaceAgreementServiceTest {
     private AccountAwareStorageBackend<JsonNode> payments;
     private AccountAwareStorageBackend<JsonNode> billing;
     private AccountAwareStorageBackend<JsonNode> catalog;
+    private final MarketplaceEventPublisher events = mock(MarketplaceEventPublisher.class);
     private MarketplaceAgreementService service;
 
     @BeforeEach
@@ -35,7 +40,8 @@ class MarketplaceAgreementServiceTest {
                 payments,
                 billing,
                 catalog,
-                null);
+                null,
+                events);
     }
 
     @Test
@@ -58,6 +64,34 @@ class MarketplaceAgreementServiceTest {
         assertEquals(agreementId, response.path("agreementViewSummaries").get(0).path("agreementId").asString());
         assertEquals("offer-1", response.path("agreementViewSummaries").get(0)
                 .path("proposalSummary").path("offerId").asString());
+    }
+
+    @Test
+    void anAmendmentWithoutAProposalKeepsTheOfferAndProduct() throws Exception {
+        catalog.put("offer-1", mapper.readTree("""
+                {"EntityType":"Offer@1.0","EntityId":"offer-1","DetailsDocument":{
+                "AgreementProposalId":"ap-Example123","ProductId":"prod-1"}}
+                """));
+        String agreementId = accept("""
+                {"intent":"NEW","agreementProposalIdentifier":"ap-Example123","requestedTerms":[{"id":"term-1"}]}
+                """);
+
+        assertEquals(agreementId, accept("{\"intent\":\"AMEND\",\"sourceAgreementIdentifier\":\"" + agreementId
+                + "\",\"requestedTerms\":[{\"id\":\"term-2\"}]}"));
+
+        assertEquals("offer-1", service.handle("DescribeAgreement",
+                mapper.readTree("{\"agreementId\":\"" + agreementId + "\"}"), "us-east-1")
+                .path("proposalSummary").path("offerId").asString());
+        verify(events).agreementAccepted(any(), eq("AMEND"),
+                eq(new MarketplaceSubscriptions.Product("prod-1", "prod-1")), eq("us-east-1"));
+    }
+
+    private String accept(String request) throws Exception {
+        String requestId = service.handle("CreateAgreementRequest", mapper.readTree(request), "us-east-1")
+                .path("agreementRequestId").asString();
+        return service.handle("AcceptAgreementRequest",
+                mapper.readTree("{\"agreementRequestId\":\"" + requestId + "\"}"), "us-east-1")
+                .path("agreementId").asString();
     }
 
     @Test

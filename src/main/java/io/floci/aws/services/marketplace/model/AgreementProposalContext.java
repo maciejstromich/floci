@@ -4,6 +4,7 @@ import java.util.List;
 
 /** Marketplace proposal metadata resolved from the shared local Catalog state. */
 public record AgreementProposalContext(
+        String sellerAccountId,
         String offerId,
         String offerSetId,
         List<ResourceReference> resources) {

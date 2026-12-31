@@ -7,6 +7,7 @@ import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
+import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.marketplace.model.AgreementProposalContext;
 import io.floci.core.lifecycle.Resettable;
@@ -46,9 +47,12 @@ public class MarketplaceAgreementService implements Resettable {
     private final AccountAwareStorageBackend<JsonNode> billingAdjustments;
     private final AccountAwareStorageBackend<JsonNode> catalogEntities;
     private final RequestContext requestContext;
+    private final MarketplaceSubscriptions subscriptions;
+    private final MarketplaceEventPublisher events;
 
     @Inject
-    public MarketplaceAgreementService(StorageFactory factory, ObjectMapper mapper, RequestContext requestContext) {
+    public MarketplaceAgreementService(StorageFactory factory, ObjectMapper mapper, RequestContext requestContext,
+                                       MarketplaceEventPublisher events) {
         this(mapper,
                 factory.create("marketplace", "marketplace-agreements.json", type()),
                 factory.create("marketplace", "marketplace-agreement-requests.json", type()),
@@ -56,7 +60,7 @@ public class MarketplaceAgreementService implements Resettable {
                 factory.create("marketplace", "marketplace-payment-requests.json", type()),
                 factory.create("marketplace", "marketplace-billing-adjustments.json", type()),
                 factory.create("marketplace", "marketplace-entities.json", type()),
-                requestContext);
+                requestContext, events);
     }
 
     MarketplaceAgreementService(ObjectMapper mapper,
@@ -66,7 +70,8 @@ public class MarketplaceAgreementService implements Resettable {
                                 AccountAwareStorageBackend<JsonNode> paymentRequests,
                                 AccountAwareStorageBackend<JsonNode> billingAdjustments,
                                 AccountAwareStorageBackend<JsonNode> catalogEntities,
-                                RequestContext requestContext) {
+                                RequestContext requestContext,
+                                MarketplaceEventPublisher events) {
         this.mapper = mapper;
         this.agreements = agreements;
         this.agreementRequests = agreementRequests;
@@ -75,6 +80,8 @@ public class MarketplaceAgreementService implements Resettable {
         this.billingAdjustments = billingAdjustments;
         this.catalogEntities = catalogEntities;
         this.requestContext = requestContext;
+        this.subscriptions = new MarketplaceSubscriptions(agreements, catalogEntities);
+        this.events = events;
     }
 
     private static TypeReference<Map<String, JsonNode>> type() {
@@ -84,11 +91,11 @@ public class MarketplaceAgreementService implements Resettable {
     public JsonNode handle(String action, JsonNode request, String region) {
         validateRegion(region);
         return switch (action) {
-            case "AcceptAgreementCancellationRequest" -> acceptCancellation(request);
+            case "AcceptAgreementCancellationRequest" -> acceptCancellation(request, region);
             case "AcceptAgreementPaymentRequest" -> transitionPayment(request, "APPROVED", null);
-            case "AcceptAgreementRequest" -> acceptAgreementRequest(request);
+            case "AcceptAgreementRequest" -> acceptAgreementRequest(request, region);
             case "BatchCreateBillingAdjustmentRequest" -> batchCreateBillingAdjustments(request);
-            case "CancelAgreement" -> cancelAgreement(request);
+            case "CancelAgreement" -> cancelAgreement(request, region);
             case "CancelAgreementCancellationRequest" -> transitionCancellation(
                     request, "CANCELLED", text(request, "cancellationReason", true));
             case "CancelAgreementPaymentRequest" -> transitionPayment(request, "CANCELLED", null);
@@ -188,7 +195,7 @@ public class MarketplaceAgreementService implements Resettable {
         return out;
     }
 
-    private ObjectNode acceptAgreementRequest(JsonNode request) {
+    private ObjectNode acceptAgreementRequest(JsonNode request, String region) {
         String requestId = text(request, "agreementRequestId", true);
         ObjectNode agreementRequest = object(agreementRequests, requestId, "Agreement request");
         if ("ACCEPTED".equals(JsonNodes.asText(agreementRequest.path("status")))) {
@@ -212,8 +219,14 @@ public class MarketplaceAgreementService implements Resettable {
         agreement.put("endTime", now + 31536000d);
         String accountId = accountId();
         agreement.putObject("acceptor").put("accountId", accountId);
-        agreement.putObject("proposer").put("accountId", accountId);
-        agreement.set("proposalSummary", proposalSummary(agreementRequest));
+        String proposal = JsonNodes.asText(agreementRequest.path("agreementProposalIdentifier"), null);
+        // An amendment that names no proposal keeps the offer of the agreement it amends.
+        if (proposal != null || !agreement.has("proposalSummary")) {
+            AgreementProposalContext context = resolveProposalContext(proposal);
+            agreement.putObject("proposer").put("accountId",
+                    context.sellerAccountId() == null ? accountId : context.sellerAccountId());
+            agreement.set("proposalSummary", proposalSummary(context));
+        }
         agreement.set("acceptedTerms", agreementRequest.path("requestedTerms").deepCopy());
         agreement.set("purchaseOrders", request.path("purchaseOrders").deepCopy());
         agreements.put(id, agreement);
@@ -226,12 +239,11 @@ public class MarketplaceAgreementService implements Resettable {
         agreementRequest.put("status", "ACCEPTED");
         agreementRequest.put("agreementId", id);
         agreementRequests.put(requestId, agreementRequest);
+        events.agreementAccepted(agreement, intent, subscriptions.product(agreement).orElse(null), region);
         return mapper.createObjectNode().put("agreementId", id);
     }
 
-    private ObjectNode proposalSummary(JsonNode agreementRequest) {
-        AgreementProposalContext context = resolveProposalContext(
-                JsonNodes.asText(agreementRequest.path("agreementProposalIdentifier"), null));
+    private ObjectNode proposalSummary(AgreementProposalContext context) {
         ObjectNode proposal = mapper.createObjectNode();
         if (context.offerId() != null) {
             proposal.put("offerId", context.offerId());
@@ -246,50 +258,47 @@ public class MarketplaceAgreementService implements Resettable {
     }
 
     private AgreementProposalContext resolveProposalContext(String proposalIdentifier) {
-        if (proposalIdentifier == null) {
-            return new AgreementProposalContext(null, null, List.of());
+        AccountEntry<JsonNode> offer = proposalIdentifier == null
+                ? null : subscriptions.offer(proposalIdentifier, accountId()).orElse(null);
+        if (offer == null) {
+            return new AgreementProposalContext(null, null, null, List.of());
         }
-        for (JsonNode entity : catalogEntities.scan(key -> true)) {
-            String entityType = JsonNodes.asText(entity.path("EntityType"));
-            if (!entityType.startsWith("Offer")) {
-                continue;
-            }
-            JsonNode details = entity.path("DetailsDocument");
-            if (!proposalIdentifier.equals(JsonNodes.asText(details.path("AgreementProposalId"), null))
-                    && !proposalIdentifier.equals(JsonNodes.asText(details.path("AgreementProposalIdentifier"), null))) {
-                continue;
-            }
-            String offerId = JsonNodes.asText(entity.path("EntityId"), null);
-            String offerSetId = JsonNodes.asText(details.path("OfferSetId"), null);
-            String productId = JsonNodes.asText(details.path("ProductId"), null);
-            String productType = JsonNodes.asText(details.path("ProductType"), "SaaSProduct");
-            List<AgreementProposalContext.ResourceReference> resources = productId == null
-                    ? List.of()
-                    : List.of(new AgreementProposalContext.ResourceReference(productId, productType));
-            return new AgreementProposalContext(offerId, offerSetId, resources);
-        }
-        return new AgreementProposalContext(null, null, List.of());
+        JsonNode details = offer.value().path("DetailsDocument");
+        String productId = JsonNodes.asText(details.path("ProductId"), null);
+        String productType = JsonNodes.asText(details.path("ProductType"), "SaaSProduct");
+        List<AgreementProposalContext.ResourceReference> resources = productId == null
+                ? List.of()
+                : List.of(new AgreementProposalContext.ResourceReference(productId, productType));
+        return new AgreementProposalContext(offer.accountId(), JsonNodes.asText(offer.value().path("EntityId"), null),
+                JsonNodes.asText(details.path("OfferSetId"), null), resources);
     }
 
     private ObjectNode describeAgreement(JsonNode request) {
-        ObjectNode agreement = requireAgreement(text(request, "agreementId", true));
-        ObjectNode out = agreement.deepCopy();
+        ObjectNode out = requirePartyAgreement(text(request, "agreementId", true));
         out.remove(List.of("acceptedTerms", "purchaseOrders", "agreementEntitlements"));
         return out;
     }
 
-    private ObjectNode cancelAgreement(JsonNode request) {
-        String id = text(request, "agreementId", true);
+    private ObjectNode cancelAgreement(JsonNode request, String region) {
+        endAgreement(text(request, "agreementId", true), region);
+        return mapper.createObjectNode();
+    }
+
+    /** Cancels the agreement. One that is no longer active keeps its end time, and its events aren't sent again. */
+    private void endAgreement(String id, String region) {
         ObjectNode agreement = requireAgreement(id);
+        if (!"ACTIVE".equals(JsonNodes.asText(agreement.path("status")))) {
+            return;
+        }
         agreement.put("status", "CANCELLED");
         agreement.put("endTime", epoch());
         agreement.put("lastUpdateTime", epoch());
         agreements.put(id, agreement);
-        return mapper.createObjectNode();
+        events.agreementEnded(agreement, subscriptions.product(agreement).orElse(null), region);
     }
 
     private ObjectNode getAgreementTerms(JsonNode request) {
-        ObjectNode agreement = requireAgreement(text(request, "agreementId", true));
+        ObjectNode agreement = requirePartyAgreement(text(request, "agreementId", true));
         return page("acceptedTerms", nodes(agreement.path("acceptedTerms")), request, 50);
     }
 
@@ -477,13 +486,9 @@ public class MarketplaceAgreementService implements Resettable {
         return record;
     }
 
-    private ObjectNode acceptCancellation(JsonNode request) {
+    private ObjectNode acceptCancellation(JsonNode request, String region) {
         ObjectNode record = transitionCancellation(request, "APPROVED", null);
-        ObjectNode agreement = requireAgreement(JsonNodes.asText(record.path("agreementId")));
-        agreement.put("status", "CANCELLED");
-        agreement.put("endTime", epoch());
-        agreement.put("lastUpdateTime", epoch());
-        agreements.put(JsonNodes.asText(agreement.path("agreementId")), agreement);
+        endAgreement(JsonNodes.asText(record.path("agreementId")), region);
         return record;
     }
 
@@ -714,6 +719,13 @@ public class MarketplaceAgreementService implements Resettable {
         } catch (NumberFormatException e) {
             throw validation("nextToken is invalid.");
         }
+    }
+
+    /** The agreement, for its acceptor or its proposer. */
+    private ObjectNode requirePartyAgreement(String id) {
+        return subscriptions.soldAgreement(id, accountId())
+                .map(agreement -> (ObjectNode) agreement.deepCopy())
+                .orElseGet(() -> requireAgreement(id));
     }
 
     private ObjectNode requireAgreement(String id) {

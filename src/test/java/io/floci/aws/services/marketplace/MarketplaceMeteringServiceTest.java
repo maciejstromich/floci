@@ -12,11 +12,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MarketplaceMeteringServiceTest {
     private final ObjectMapper mapper = JacksonConfig.jsonMapper();
+    private final AccountAwareStorageBackend<JsonNode> agreements =
+            AccountAwareStorageBackend.inMemory("000000000000");
     private MarketplaceMeteringService service;
 
     @BeforeEach
@@ -24,6 +27,7 @@ class MarketplaceMeteringServiceTest {
         service = new MarketplaceMeteringService(mapper, null,
                 new MarketplaceIntegrationCalls(mapper, AccountAwareStorageBackend.inMemory("000000000000")),
                 AccountAwareStorageBackend.inMemory("000000000000"),
+                agreements,
                 AccountAwareStorageBackend.inMemory("000000000000"),
                 AccountAwareStorageBackend.inMemory("000000000000"),
                 AccountAwareStorageBackend.inMemory("000000000000"));
@@ -37,6 +41,53 @@ class MarketplaceMeteringServiceTest {
         String header = new String(Base64.getUrlDecoder().decode(jwt.split("\\.")[0]), StandardCharsets.UTF_8);
         assertEquals("PS256", mapper.readTree(header).path("alg").asString());
         assertEquals(256, Base64.getUrlDecoder().decode(jwt.split("\\.")[2]).length);
+    }
+
+    @Test
+    void usageAfterTheFinalReportingWindowIsNotSubscribed() throws Exception {
+        long now = System.currentTimeMillis() / 1000L;
+        putAgreement("agr-open", "agr-open", "222222222222", "CANCELLED", now - 1800);
+        putAgreement("agr-closed", "agr-closed", "333333333333", "CANCELLED", now - 7200);
+
+        assertEquals("Success", meter("222222222222", null).path("Status").asString());
+        assertEquals("Success", meter("999999999999", null).path("Status").asString());
+        JsonNode closed = meter("333333333333", null);
+        assertEquals("CustomerNotSubscribed", closed.path("Status").asString());
+        assertFalse(closed.has("MeteringRecordId"));
+        assertEquals("CustomerNotSubscribed", meter("333333333333", licenseOf("agr-closed")).path("Status").asString());
+    }
+
+    @Test
+    void aReplacedAgreementIsMeteredThroughTheLicenseItShares() throws Exception {
+        long now = System.currentTimeMillis() / 1000L;
+        putAgreement("agr-old", "agr-old", "222222222222", "REPLACED", now + 86400);
+        putAgreement("agr-new", "agr-old", "222222222222", "ACTIVE", now + 86400);
+
+        assertEquals(licenseOf("agr-old"), licenseOf("agr-new"));
+        assertEquals("Success", meter("222222222222", licenseOf("agr-old")).path("Status").asString());
+    }
+
+    private String licenseOf(String agreementId) throws Exception {
+        return service.handle("ResolveCustomer", mapper.readTree("{\"RegistrationToken\":\"" + agreementId + "\"}"),
+                "us-east-1").path("LicenseArn").asString();
+    }
+
+    private JsonNode meter(String customer, String licenseArn) throws Exception {
+        String identity = licenseArn == null ? "" : ",\"LicenseArn\":\"" + licenseArn + "\"";
+        return service.handle("BatchMeterUsage", mapper.readTree("{" + (licenseArn == null
+                ? "\"ProductCode\":\"prod-1\"," : "") + "\"UsageRecords\":[{\"Timestamp\":"
+                + System.currentTimeMillis() / 1000L + ",\"Dimension\":\"users\",\"Quantity\":1,"
+                + "\"CustomerAWSAccountId\":\"" + customer + "\"" + identity + "}]}"), "us-east-1")
+                .path("Results").path(0);
+    }
+
+    private void putAgreement(String id, String initialId, String acceptor, String status, long endTime)
+            throws Exception {
+        agreements.put(id, mapper.readTree("""
+                {"agreementId":"%s","initialAgreementId":"%s","status":"%s","endTime":%d,
+                "acceptor":{"accountId":"%s"},"proposer":{"accountId":"000000000000"},
+                "proposalSummary":{"offerId":"offer-1","resources":[{"id":"prod-1","type":"SaaSProduct"}]}}
+                """.formatted(id, initialId, status, endTime, acceptor)));
     }
 
     @Test

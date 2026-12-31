@@ -49,12 +49,14 @@ public class MarketplaceMeteringService implements Resettable {
     private final AccountAwareStorageBackend<JsonNode> clientTokens;
     private final AccountAwareStorageBackend<JsonNode> customerMappings;
     private final MarketplaceIntegrationCalls calls;
+    private final MarketplaceSubscriptions subscriptions;
 
     @Inject
     public MarketplaceMeteringService(StorageFactory factory, ObjectMapper mapper,
                                       RequestContext context, MarketplaceIntegrationCalls calls) {
         this(mapper, context, calls,
                 factory.create("marketplace", "marketplace-entities.json", type()),
+                factory.create("marketplace", "marketplace-agreements.json", type()),
                 factory.create("marketplace", "marketplace-metering-records.json", type()),
                 factory.create("marketplace", "marketplace-metering-client-tokens.json", type()),
                 factory.create("marketplace", "marketplace-metering-customers.json", type()));
@@ -62,6 +64,7 @@ public class MarketplaceMeteringService implements Resettable {
 
     MarketplaceMeteringService(ObjectMapper mapper, RequestContext context, MarketplaceIntegrationCalls calls,
                                AccountAwareStorageBackend<JsonNode> entities,
+                               AccountAwareStorageBackend<JsonNode> agreements,
                                AccountAwareStorageBackend<JsonNode> meterRecords,
                                AccountAwareStorageBackend<JsonNode> clientTokens,
                                AccountAwareStorageBackend<JsonNode> customerMappings) {
@@ -72,6 +75,7 @@ public class MarketplaceMeteringService implements Resettable {
         this.meterRecords = meterRecords;
         this.clientTokens = clientTokens;
         this.customerMappings = customerMappings;
+        this.subscriptions = new MarketplaceSubscriptions(agreements, entities);
     }
 
     private static TypeReference<Map<String, JsonNode>> type() { return new TypeReference<>() {}; }
@@ -161,6 +165,12 @@ public class MarketplaceMeteringService implements Resettable {
                 throw new AwsException("InvalidLicenseException",
                         "LicenseArn is required when ProductCode is not supplied.", 400);
             }
+            ObjectNode result = results.addObject();
+            result.set("UsageRecord", record.deepCopy());
+            if (subscriptions.isUnsubscribed(licenseArn, requestProduct, customerAccount, accountId(), Instant.now())) {
+                result.put("Status", "CustomerNotSubscribed");
+                continue;
+            }
             String productIdentity = licenseArn != null ? licenseArn : requestProduct;
             String customerIdentity = customerAccount != null ? customerAccount : customerId;
             String key = region + "/batch/" + Digests.sha256Hex(productIdentity + "|" + customerIdentity + "|" + dimension + "|"
@@ -185,9 +195,7 @@ public class MarketplaceMeteringService implements Resettable {
                     calls.recordUsage("BatchMeterUsage", usageProduct, dimension, Instant.now());
                 }
             }
-            ObjectNode result = mapper.createObjectNode();
-            result.set("UsageRecord", record.deepCopy()); result.put("MeteringRecordId", recordId); result.put("Status", status);
-            results.add(result);
+            result.put("MeteringRecordId", recordId).put("Status", status);
         }
         ObjectNode response = mapper.createObjectNode(); response.set("Results", results); response.set("UnprocessedRecords", mapper.createArrayNode());
         return response;
@@ -229,6 +237,18 @@ public class MarketplaceMeteringService implements Resettable {
             throw new AwsException("InvalidTokenException", "RegistrationToken is required.", 400);
         }
         String token = JsonNodes.asText(tokenNode);
+        JsonNode agreement = subscriptions.soldAgreement(token, accountId()).orElse(null);
+        MarketplaceSubscriptions.Product product = agreement == null
+                ? null : subscriptions.product(agreement).orElse(null);
+        if (product != null) {
+            calls.record("ResolveCustomer", product.code(), Instant.now());
+            ObjectNode customer = mapper.createObjectNode()
+                    .put("ProductCode", product.code())
+                    .put("CustomerAWSAccountId", MarketplaceSubscriptions.acceptor(agreement))
+                    .put("LicenseArn", MarketplaceSubscriptions.licenseArn(agreement, region));
+            customer.putObject("Metadata").put("AgreementId", token);
+            return customer;
+        }
         JsonNode existing = customerMappings.get(region + "/" + token).orElse(null);
         if (existing != null) {
             calls.record("ResolveCustomer", JsonNodes.asText(existing.path("ProductCode")), Instant.now());
@@ -268,7 +288,8 @@ public class MarketplaceMeteringService implements Resettable {
                 return JsonNodes.asText(customer.path("ProductCode"));
             }
         }
-        return null;
+        return subscriptions.licensedAgreements(licenseArn, accountId()).stream().findFirst()
+                .flatMap(subscriptions::product).map(MarketplaceSubscriptions.Product::code).orElse(null);
     }
 
     private void validateAllocations(JsonNode allocations, int quantity) {
